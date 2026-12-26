@@ -10,7 +10,9 @@
 #include "servo_easing.h"
 
 #include <driver/gpio.h>
+#include <driver/ledc.h>
 #include <driver/spi_common.h>
+#include <esp_err.h>
 #include <esp_lcd_panel_io.h>
 #include <esp_lcd_panel_ops.h>
 #include <esp_lcd_panel_vendor.h>
@@ -20,6 +22,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -73,8 +76,9 @@ DualServoEasingConfig MakeServoConfig() {
 // Software mute is deliberately implemented in the PCM path instead of calling
 // AudioCodec::SetOutputVolume(0): SetOutputVolume persists the value to NVS and
 // AudioCodec::Start() replaces a persisted 0 with 10 on the next boot. Feeding
-// silence keeps the I2S clock and TX drain accounting intact, and the optional
-// amplifier EN/SD pin provides a second, hardware-level mute.
+// silence keeps the I2S clock and TX drain accounting intact. The optional
+// amplifier EN/SD pin is kept off until AudioService enables the output and the
+// codec is unmuted, so the amplifier does not stay powered while idle.
 class RobotAudioCodec : public NoAudioCodecSimplex {
 public:
     RobotAudioCodec(int input_sample_rate, int output_sample_rate, gpio_num_t spk_bclk,
@@ -82,14 +86,31 @@ public:
                     gpio_num_t mic_ws, gpio_num_t mic_din)
         : NoAudioCodecSimplex(input_sample_rate, output_sample_rate, spk_bclk, spk_ws, spk_dout,
                               mic_sck, mic_ws, mic_din) {
+        ConfigureAmplifier();
     }
 
-    void SetMuted(bool muted) { muted_.store(muted, std::memory_order_relaxed); }
+    void SetMuted(bool muted) {
+        std::lock_guard<std::mutex> lock(amp_mutex_);
+        muted_.store(muted, std::memory_order_relaxed);
+        UpdateAmplifierLocked();
+    }
     bool IsMuted() const { return muted_.load(std::memory_order_relaxed); }
 
 protected:
+    void EnableOutput(bool enable) override {
+        // Serialize with SetMuted(): both can run from different tasks and
+        // must not interleave state updates with an older GPIO write.
+        std::lock_guard<std::mutex> lock(amp_mutex_);
+        NoAudioCodecSimplex::EnableOutput(enable);
+        output_on_.store(output_enabled_, std::memory_order_relaxed);
+        UpdateAmplifierLocked();
+    }
+
     int Write(const int16_t* data, int samples) override {
-        if (!IsMuted() || samples <= 0) {
+        if (samples <= 0) {
+            return 0;
+        }
+        if (!IsMuted()) {
             return NoAudioCodecSimplex::Write(data, samples);
         }
         if (silence_.size() < static_cast<size_t>(samples)) {
@@ -99,8 +120,45 @@ protected:
     }
 
 private:
+    void ConfigureAmplifier() {
+        std::lock_guard<std::mutex> lock(amp_mutex_);
+        if (pa_pin_ == GPIO_NUM_NC) {
+            return;
+        }
+        gpio_config_t io_config = {};
+        io_config.pin_bit_mask = 1ULL << static_cast<unsigned>(pa_pin_);
+        io_config.mode = GPIO_MODE_OUTPUT;
+        io_config.pull_up_en = GPIO_PULLUP_DISABLE;
+        io_config.pull_down_en = GPIO_PULLDOWN_DISABLE;
+        io_config.intr_type = GPIO_INTR_DISABLE;
+        // Latch the inactive level before enabling the output driver so an
+        // active-low amplifier enable cannot glitch on during gpio_config().
+        const bool inactive_level = !pa_active_high_;
+        gpio_set_level(pa_pin_, inactive_level ? 1 : 0);
+        esp_err_t err = gpio_config(&io_config);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "Amplifier enable GPIO config failed: %s", esp_err_to_name(err));
+            pa_pin_ = GPIO_NUM_NC;
+            return;
+        }
+        UpdateAmplifierLocked();
+    }
+
+    void UpdateAmplifierLocked() {
+        if (pa_pin_ == GPIO_NUM_NC) {
+            return;
+        }
+        const bool enabled = output_on_.load(std::memory_order_relaxed) && !IsMuted();
+        const bool level = enabled == pa_active_high_;
+        gpio_set_level(pa_pin_, level ? 1 : 0);
+    }
+
     std::atomic<bool> muted_{false};
+    std::atomic<bool> output_on_{false};
+    gpio_num_t pa_pin_ = kAudioPaEnablePin;
+    bool pa_active_high_ = kAudioPaEnabledLevel;
     std::vector<int16_t> silence_;
+    std::mutex amp_mutex_;
 };
 
 struct ExpressionPose {
@@ -153,7 +211,7 @@ private:
     DualServoEasing servos_;
     bool servos_ready_ = false;
     bool muted_ = false;
-    size_t expression_index_ = 0;
+    std::atomic<size_t> expression_index_{0};
 
     void InitializeDisplay() {
         spi_bus_config_t bus_config = {};
@@ -206,41 +264,19 @@ private:
     // This covers both local touch cycling and server/app-driven emotions so
     // the head pose follows the displayed expression through one path.
     void OnEmotionShown(const char* emotion) {
-        if (!servos_ready_ || emotion == nullptr) {
+        if (emotion == nullptr) {
             return;
         }
-        for (const ExpressionPose& pose : kExpressions) {
+        for (size_t i = 0; i < kExpressionCount; ++i) {
+            const ExpressionPose& pose = kExpressions[i];
             if (std::strcmp(pose.emotion, emotion) == 0) {
-                servos_.MoveTo(pose.tilt_deg, pose.pan_deg, kExpressionMoveDurationMs);
+                expression_index_.store(i, std::memory_order_relaxed);
+                if (servos_ready_) {
+                    servos_.MoveTo(pose.tilt_deg, pose.pan_deg, kExpressionMoveDurationMs);
+                }
                 return;
             }
         }
-    }
-
-    void InitializePaControl() {
-        if (kAudioPaEnablePin == GPIO_NUM_NC) {
-            return;
-        }
-        gpio_config_t io_config = {};
-        io_config.pin_bit_mask = 1ULL << static_cast<unsigned>(kAudioPaEnablePin);
-        io_config.mode = GPIO_MODE_OUTPUT;
-        io_config.pull_up_en = GPIO_PULLUP_DISABLE;
-        io_config.pull_down_en = GPIO_PULLDOWN_DISABLE;
-        io_config.intr_type = GPIO_INTR_DISABLE;
-        esp_err_t err = gpio_config(&io_config);
-        if (err != ESP_OK) {
-            ESP_LOGW(TAG, "Amplifier enable GPIO config failed: %s", esp_err_to_name(err));
-            return;
-        }
-        SetPaEnabled(true);
-    }
-
-    void SetPaEnabled(bool enabled) {
-        if (kAudioPaEnablePin == GPIO_NUM_NC) {
-            return;
-        }
-        const bool active = enabled == kAudioPaEnabledLevel;
-        gpio_set_level(kAudioPaEnablePin, active ? 1 : 0);
     }
 
     void InitializeServos() {
@@ -273,18 +309,21 @@ private:
     }
 
     void ApplyExpression(size_t index) {
-        expression_index_ = index % kExpressionCount;
         if (display_ == nullptr) {
             return;
         }
-        const ExpressionPose& pose = kExpressions[expression_index_];
-        const bool shown = display_->SetEmotion(pose.emotion);
-        if (!shown) {
+        const size_t next = index % kExpressionCount;
+        const ExpressionPose& pose = kExpressions[next];
+        if (!display_->SetEmotion(pose.emotion)) {
             ESP_LOGW(TAG, "Emotion '%s' was not accepted by the display", pose.emotion);
+            return;
         }
+        expression_index_.store(next, std::memory_order_relaxed);
     }
 
-    void CycleExpression() { ApplyExpression(expression_index_ + 1); }
+    void CycleExpression() {
+        ApplyExpression(expression_index_.load(std::memory_order_relaxed) + 1);
+    }
 
     void SetMuted(bool muted) {
         if (muted_ == muted) {
@@ -292,7 +331,6 @@ private:
         }
         muted_ = muted;
         audio_codec_.SetMuted(muted);
-        SetPaEnabled(!muted);
         if (display_ != nullptr) {
             if (muted) {
                 display_->ShowNotification(Lang::Strings::MUTED);
@@ -354,7 +392,6 @@ public:
                        kAudioSpeakerLrckPin, kAudioSpeakerDoutPin, kAudioMicSckPin, kAudioMicWsPin,
                        kAudioMicDinPin) {
         InitializeDisplay();
-        InitializePaControl();
         InitializeServos();
         InitializeButtons();
         GetBacklight()->RestoreBrightness();

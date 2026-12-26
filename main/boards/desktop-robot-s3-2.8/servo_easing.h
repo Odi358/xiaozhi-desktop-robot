@@ -5,10 +5,10 @@
 #include <driver/ledc.h>
 #include <esp_err.h>
 #include <esp_timer.h>
-#include <freertos/FreeRTOS.h>
 
 #include <atomic>
 #include <cstdint>
+#include <mutex>
 
 struct ServoAxisConfig {
     gpio_num_t gpio = GPIO_NUM_NC;
@@ -79,7 +79,7 @@ private:
     AxisState tilt_state_ = {};
     AxisState pan_state_ = {};
     esp_timer_handle_t timer_ = nullptr;
-    portMUX_TYPE state_lock_ = portMUX_INITIALIZER_UNLOCKED;
+    std::mutex state_mutex_;
     std::atomic<bool> ready_{false};
 };
 

@@ -15,9 +15,9 @@ constexpr float kPhysicalAngleSpan = 180.0F;
 
 bool AxisConfigIsValid(const ServoAxisConfig& axis) {
     return axis.gpio != GPIO_NUM_NC && axis.min_deg < axis.max_deg &&
-           axis.home_deg >= axis.min_deg && axis.home_deg <= axis.max_deg &&
-           axis.min_pulse_us >= 500 && axis.max_pulse_us <= 2500 &&
-           axis.min_pulse_us < axis.max_pulse_us;
+           axis.max_deg <= 180 && axis.home_deg >= axis.min_deg &&
+           axis.home_deg <= axis.max_deg && axis.min_pulse_us >= 500 &&
+           axis.max_pulse_us <= 2500 && axis.min_pulse_us < axis.max_pulse_us;
 }
 
 }  // namespace
@@ -155,7 +155,10 @@ void DualServoEasing::MoveTo(float tilt_deg, float pan_deg, uint32_t duration_ms
         pan_deg, static_cast<float>(config_.pan.min_deg), static_cast<float>(config_.pan.max_deg));
     const int64_t now_ms = esp_timer_get_time() / 1000;
 
-    portENTER_CRITICAL(&state_lock_);
+    // Hold the lock across the immediate PWM write so a timer tick that
+    // computed its position before this call cannot overwrite it with a stale
+    // duty after MoveTo() returns.
+    std::lock_guard<std::mutex> lock(state_mutex_);
     const float tilt_now = CurrentPosition(tilt_state_, now_ms);
     const float pan_now = CurrentPosition(pan_state_, now_ms);
 
@@ -172,10 +175,6 @@ void DualServoEasing::MoveTo(float tilt_deg, float pan_deg, uint32_t duration_ms
     if (duration_ms == 0) {
         tilt_state_.current_deg = clamped_tilt;
         pan_state_.current_deg = clamped_pan;
-    }
-    portEXIT_CRITICAL(&state_lock_);
-
-    if (duration_ms == 0) {
         WritePulse(config_.tilt_channel, config_.tilt, clamped_tilt);
         WritePulse(config_.pan_channel, config_.pan, clamped_pan);
     }
@@ -195,14 +194,9 @@ void DualServoEasing::OnTimer() {
     }
 
     const int64_t now_ms = esp_timer_get_time() / 1000;
-    float tilt_deg = config_.tilt.home_deg;
-    float pan_deg = config_.pan.home_deg;
-
-    portENTER_CRITICAL(&state_lock_);
-    tilt_deg = CurrentPosition(tilt_state_, now_ms);
-    pan_deg = CurrentPosition(pan_state_, now_ms);
-    portEXIT_CRITICAL(&state_lock_);
-
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    const float tilt_deg = CurrentPosition(tilt_state_, now_ms);
+    const float pan_deg = CurrentPosition(pan_state_, now_ms);
     WritePulse(config_.tilt_channel, config_.tilt, tilt_deg);
     WritePulse(config_.pan_channel, config_.pan, pan_deg);
 }
