@@ -136,8 +136,16 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
     afe_config->aec_nlp_level = AEC_NLP_LEVEL_VERYAGGR;
     afe_config->ns_init = false;
     afe_config->vad_init = kUseAfeForVoiceProcessing;
+#ifdef CONFIG_AUDIO_VAD_MODE
+    afe_config->vad_mode = static_cast<vad_mode_t>(CONFIG_AUDIO_VAD_MODE);
+#else
     afe_config->vad_mode = VAD_MODE_0;
+#endif
+#ifdef CONFIG_AUDIO_VAD_MIN_NOISE_MS
+    afe_config->vad_min_noise_ms = CONFIG_AUDIO_VAD_MIN_NOISE_MS;
+#else
     afe_config->vad_min_noise_ms = 100;
+#endif
     if (vad_model_name != nullptr) {
         afe_config->vad_model_name = vad_model_name;
     }

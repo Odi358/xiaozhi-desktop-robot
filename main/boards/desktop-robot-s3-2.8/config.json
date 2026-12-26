@@ -1,0 +1,14 @@
+{
+    "type": "desktop-robot-s3-2.8",
+    "target": "esp32s3",
+    "builds": [
+        {
+            "name": "desktop-robot-s3-2.8",
+            "sdkconfig_append": [
+                "CONFIG_LCD_ST7789_240X320=y",
+                "CONFIG_AUDIO_VAD_MODE=0",
+                "CONFIG_AUDIO_VAD_MIN_NOISE_MS=100"
+            ]
+        }
+    ]
+}

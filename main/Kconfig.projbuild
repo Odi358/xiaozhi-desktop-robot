@@ -193,6 +193,9 @@ choice BOARD_TYPE
     config BOARD_TYPE_CYBERAI_VOCAT_V2_1
         bool "Cyberai-Vocat-V2.1"
         depends on IDF_TARGET_ESP32S3
+    config BOARD_TYPE_DESKTOP_ROBOT_S3_2_8
+        bool "Desktop Robot ESP32-S3 2.8-inch LCD (桌面机器人)"
+        depends on IDF_TARGET_ESP32S3
     config BOARD_TYPE_DF_S3_AI_CAM
         bool "DFRobot ESP32-S3 AI Camera Module"
         depends on IDF_TARGET_ESP32S3
@@ -838,7 +841,7 @@ config BREAD_COMPACT_WIFI_CAM_DISABLE_LCD
         Enable this to run without the LCD so USB-Serial/JTAG stays available.
 
 choice DISPLAY_LCD_TYPE
-    depends on BOARD_TYPE_BREAD_COMPACT_WIFI_LCD || BOARD_TYPE_BREAD_COMPACT_ESP32_LCD || BOARD_TYPE_WDMOMO_CGC || BOARD_TYPE_BREAD_COMPACT_WIFI_CAM || (BOARD_TYPE_WK_ESP32S3_DEV && WK_ESP32S3_DEV_DISPLAY_LCD)
+    depends on BOARD_TYPE_BREAD_COMPACT_WIFI_LCD || BOARD_TYPE_BREAD_COMPACT_ESP32_LCD || BOARD_TYPE_WDMOMO_CGC || BOARD_TYPE_BREAD_COMPACT_WIFI_CAM || BOARD_TYPE_DESKTOP_ROBOT_S3_2_8 || (BOARD_TYPE_WK_ESP32S3_DEV && WK_ESP32S3_DEV_DISPLAY_LCD)
     prompt "LCD Type"
     default LCD_ST7789_240X320
     help
@@ -1098,6 +1101,27 @@ config USE_AUDIO_PROCESSOR
         Enable the shared AFE uplink path with AEC and VAD. Noise suppression
         is not enabled because this project does not provide an NSNet model.
         Requires ESP32-S3, ESP32-P4, or ESP32-S31 with PSRAM.
+
+config AUDIO_VAD_MODE
+    int "AFE VAD mode"
+    range 0 4
+    default 0
+    depends on USE_AUDIO_PROCESSOR
+    help
+        Maps directly to ESP-SR afe_config_t::vad_mode. The project default is
+        VAD_MODE_0 (0). In ESP-SR, higher modes are more restrictive about
+        reporting speech. Tune one step at a time on the target hardware and
+        keep the value compatible with the ESP-SR version selected by the build.
+
+config AUDIO_VAD_MIN_NOISE_MS
+    int "AFE VAD minimum noise duration (ms)"
+    range 64 1000
+    default 100
+    depends on USE_AUDIO_PROCESSOR
+    help
+        Maps directly to ESP-SR afe_config_t::vad_min_noise_ms. The project
+        default is 100 ms. This affects the uplink VAD/endpoint path, not a
+        device-side "any voice interrupts TTS" feature.
 
 config USE_DEVICE_AEC
     bool "Enable Device-Side AEC"
